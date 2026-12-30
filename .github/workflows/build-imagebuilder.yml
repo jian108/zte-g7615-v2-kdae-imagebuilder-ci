@@ -1,0 +1,272 @@
+name: Build ZTE ImageBuilder (one-time full build, kdae)
+# 一次全编产 standalone ImageBuilder（fxfall/ZWRT@next 双机 +
+# kdae/daed）；之后 package-image 分钟级打包。
+"on":
+  workflow_dispatch:
+    inputs:
+      source_repo: {description: "ZWRT repo", required: true, default: "fxfall/ZWRT"}
+      source_ref: {description: "ZWRT branch", required: true, default: "next"}
+      dae_repo: {description: "dae(kdae) repo", required: true, default: "olicesx/dae"}
+      dae_ref: {description: "dae branch", required: true, default: "kdae"}
+      luci_daed_repo: {description: "luci-app-daed repo", required: true, default: "QiuSimons/luci-app-daed"}
+      luci_daed_ref: {description: "luci-app-daed branch", required: true, default: "kix"}
+      disable_flow_offload: {description: "首启关 flow offload（dae TC 分流）", required: true, type: boolean, default: true}
+permissions: {contents: write}  # gh release create 需要
+concurrency: {group: "build-zte-kdae-imagebuilder-${{ github.ref }}", cancel-in-progress: false}
+env: {TZ: Asia/Shanghai, GIT_TERMINAL_PROMPT: "0", CCACHE_DIR: "${{ github.workspace }}/openwrt/.ccache", CCACHE_BASEDIR: "${{ github.workspace }}/openwrt"}
+jobs:
+  build:
+    name: ZTE G7615+G7615V2 (zte/zx279133) kdae
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: ci, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ inputs.source_repo }}", ref: "${{ inputs.source_ref }}", path: openwrt, fetch-depth: 1, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ inputs.dae_repo }}", ref: "${{ inputs.dae_ref }}", path: dae-src, fetch-depth: 1, persist-credentials: false}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ inputs.luci_daed_repo }}", ref: "${{ inputs.luci_daed_ref }}", path: luci-daed-src, fetch-depth: 1, persist-credentials: false}
+      - id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "source_sha=$(git -C openwrt rev-parse HEAD)"
+            echo "dae_sha=$(git -C dae-src rev-parse HEAD)"
+            echo "luci_daed_sha=$(git -C luci-daed-src rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+          git -C openwrt log -1 --oneline
+          git -C dae-src log -1 --oneline
+          git -C luci-daed-src log -1 --oneline
+          grep -E '^go ' dae-src/go.mod
+          grep -E '^(PKG_VERSION|DAED_VERSION|WING_VERSION|CORE_VERSION)[:?]?=' luci-daed-src/daed/Makefile
+          cat openwrt/feeds.conf.default
+      - name: Free disk
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /swapfile /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache /usr/local/share/powershell /usr/local/share/chromium /opt/microsoft /usr/share/swift || true
+          sudo docker image prune -af || true; sudo apt-get clean || true; df -h /
+      - name: Install deps
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libclang-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip-full pahole patch pkgconf python3 python3-setuptools python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          ccache --max-size=5G; ccache --set-config=compression=true; ccache -z || true
+      # cache save/restore 路径逐字一致且分开存（合并路径 restore 单路径必 miss）
+      - uses: actions/cache/restore@v4
+        with: {path: openwrt/dl, key: "dl-zte-kdae-ib-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default') }}", restore-keys: "dl-zte-kdae-ib-\ndl-zte-ib-\ndl-zwrt-"}
+      - uses: actions/cache/restore@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-kdae-ib-${{ github.run_id }}", restore-keys: "ccache-zte-kdae-ib-\nccache-zte-ib-"}
+      - shell: bash
+        run: |
+          mkdir -p openwrt/.ccache
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache --max-size=5G
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
+      - name: Prepare
+        shell: bash
+        env: {OPENWRT_DIR: "${{ github.workspace }}/openwrt", DAE_SRC: "${{ github.workspace }}/dae-src", DAED_PKGS_DIR: "${{ github.workspace }}/luci-daed-src", DAE_REPO: "${{ inputs.dae_repo }}", DAE_SHA: "${{ steps.resolve.outputs.dae_sha }}", CONFIG_SEED: "${{ github.workspace }}/ci/config/zte-g7615-g7615v2.config", OVERLAY_DIR: "${{ github.workspace }}/ci/files", META_DIR: "${{ github.workspace }}/artifacts-meta", DISABLE_FLOW_OFFLOAD: "${{ inputs.disable_flow_offload }}"}
+        run: bash ci/scripts/prepare.sh
+      - name: Download
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j8; find dl -type f -size -1024c -delete; make download -j8
+      # toolchain 缓存：staging+build stamps 一起存；key 只绑源码 SHA +
+      # Go 版本（prepare/workflow 修复不进 key，免得每轮修复冷编），
+      # 不跨源码 SHA prefix restore。PT1570 版 usable 恒 false 未查清，
+      # 这里 tc_stamp 只作诊断不作硬条件，gcc 能跑+tools stamp 在即用，
+      # 校验不过删树冷编不杀构建。
+      - name: Restore toolchain cache
+        id: toolchain-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-kdae-${{ steps.resolve.outputs.source_sha }}-go1.27
+      - name: Verify restored toolchain (fallback to rebuild if bad)
+        id: toolchain-verify
+        shell: bash
+        env: {CACHE_HIT: "${{ steps.toolchain-cache.outputs.cache-hit }}"}
+        run: |
+          usable=false
+          echo "toolchain cache hit: ${CACHE_HIT:-false}"
+          if [ "$CACHE_HIT" = "true" ]; then
+            gcc_bin="$(ls openwrt/staging_dir/toolchain-*/bin/*-openwrt-linux-*-gcc 2>/dev/null | head -n1 || true)"
+            tools_stamp="$(ls openwrt/staging_dir/host/stamp/.tools_compile* 2>/dev/null | head -n1 || true)"
+            tc_stamp="$(ls openwrt/staging_dir/toolchain-*/stamp/.toolchain_compile* 2>/dev/null | head -n1 || true)"
+            go_bin="$(ls openwrt/staging_dir/hostpkg/lib/go*/bin/go 2>/dev/null | head -n1 || true)"
+            echo "gcc=$gcc_bin tools_stamp=$tools_stamp tc_stamp=$tc_stamp go=$go_bin"
+            ls openwrt/staging_dir/ 2>/dev/null || true
+            if [ -n "$gcc_bin" ] && [ -x "$gcc_bin" ] && \
+               "$gcc_bin" --version >/dev/null 2>&1 && [ -n "$tools_stamp" ]; then
+              find openwrt/staging_dir/host/stamp -type f -exec touch {} + 2>/dev/null || true
+              find openwrt/staging_dir/toolchain-*/stamp -type f -exec touch {} + 2>/dev/null || true
+              for d in openwrt/build_dir/host openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-*; do
+                [ -d "$d" ] && find "$d" -name '.built*' -exec touch {} + || true
+              done
+              if [ -n "$go_bin" ] && [ -x "$go_bin" ]; then "$go_bin" version || true
+              else echo "::warning::go not in toolchain cache; golang/host will build later"; fi
+              du -sh openwrt/staging_dir/host openwrt/staging_dir/hostpkg openwrt/staging_dir/toolchain-* 2>/dev/null || true
+              usable=true
+            else
+              echo "::warning::toolchain cache incomplete; discarding and rebuilding"
+              rm -rf openwrt/staging_dir/host openwrt/staging_dir/hostpkg \
+                openwrt/staging_dir/toolchain-* openwrt/build_dir/host \
+                openwrt/build_dir/hostpkg openwrt/build_dir/toolchain-*
+            fi
+          fi
+          echo "usable=$usable" >> "$GITHUB_OUTPUT"
+          echo "toolchain cache usable: $usable"
+      - name: Toolchain
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make tools/compile toolchain/compile -j"$(nproc)"
+          make package/golang/host/compile -j"$(nproc)" || \
+            echo "::warning::golang/host prebuild failed; will build in daed step"
+          du -sh staging_dir/host staging_dir/hostpkg staging_dir/toolchain-* 2>/dev/null || true
+      - name: Save toolchain cache
+        if: steps.toolchain-verify.outputs.usable != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/staging_dir/host
+            openwrt/staging_dir/hostpkg
+            openwrt/staging_dir/toolchain-*
+            openwrt/build_dir/host
+            openwrt/build_dir/hostpkg
+            openwrt/build_dir/toolchain-*
+          key: toolchain-zte-kdae-${{ steps.resolve.outputs.source_sha }}-go1.27
+      - if: always()
+        uses: actions/cache/save@v4
+        with: {path: openwrt/dl, key: "dl-zte-kdae-ib-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default') }}"}
+      - if: always()
+        uses: actions/cache/save@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-kdae-ib-${{ github.run_id }}"}
+      - name: Kernel + verify BTF
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C openwrt target/linux/compile -j"$(nproc)"
+          OPENWRT_DIR="$GITHUB_WORKSPACE/openwrt" bash ci/scripts/verify-kernel.sh
+      # daed 先编 fail-fast（kernel 已编，kmod 依赖的 .config 已生成）：
+      # Prepare clone wing+kdae core、下 Node 建 WebUI，Compile 生成
+      # eBPF + Go 编译。失败单线程 verbose 重跑拿真实错误。
+      - name: Compile daed first (fail fast on Go/eBPF/WebUI)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make package/daed/compile package/luci-app-daed/compile -j"$(nproc)"; then
+            echo "::error::daed compile failed; rerunning single-thread verbose"
+            make package/daed/compile -j1 V=s
+            exit 1
+          fi
+          bin="$(find build_dir -path '*/daed-*/wing/dae-wing' -type f | head -n1 || true)"
+          [ -n "$bin" ] || bin="$(find build_dir -name 'dae-wing' -type f | head -n1 || true)"
+          test -n "$bin"
+          file "$bin"; readelf -h "$bin" | grep -q 'AArch64'; ls -lh "$bin"; df -h /
+      # 清理只删源码 checkout；不删 daed build_dir/.git（AUTOREBUILD /
+      # REVISION=unknown 教训）。touch .built 用 find 兜底，禁止裸 glob
+      # （PT1570 kdae run #9 死于 touch glob 路径不匹配）。
+      - name: Free disk before firmware build (keep daed build and .git)
+        shell: bash
+        run: |
+          df -h /
+          rm -rf dae-src luci-daed-src
+          find openwrt/build_dir -path '*daed*' -name '.built*' -exec touch {} + || true
+          test -d openwrt/.git
+          rev="$(cd openwrt && TOPDIR="$PWD" bash scripts/getver.sh)"
+          echo "REVISION=$rev"; test -n "$rev"; test "$rev" != "unknown"
+          df -h /
+      - name: Build firmware + ImageBuilder
+        timeout-minutes: 180
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d .git
+          rev="$(TOPDIR="$PWD" bash scripts/getver.sh)"; echo "REVISION=$rev"; test "$rev" != "unknown"
+          make -j"$(nproc)" || { echo "::warning::parallel build failed; verbose single-thread retry"; make -j1 V=s; }
+          ccache -s || true; df -h /
+      - if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with: {path: openwrt/.ccache, key: "ccache-zte-kdae-ib-final-${{ github.run_id }}"}
+      # 先收集 meta 并上传 IB/固件，再严格校验（校验 bug 不能丢 IB）
+      - name: Collect meta
+        shell: bash
+        env: {SOURCE_SHA: "${{ steps.resolve.outputs.source_sha }}", DAE_SHA: "${{ steps.resolve.outputs.dae_sha }}", LUCI_DAED_SHA: "${{ steps.resolve.outputs.luci_daed_sha }}"}
+        run: |
+          set -euo pipefail
+          ls -lh openwrt/bin/targets/zte/zx279133/
+          ls openwrt/bin/targets/zte/zx279133/*imagebuilder* >/dev/null || { echo "::error::no IB tarball; CONFIG_IB dropped?"; grep -E '^CONFIG_IB' openwrt/.config || true; exit 1; }
+          mkdir -p artifacts-meta
+          manifest="$(ls openwrt/bin/targets/zte/zx279133/*.manifest | head -n1 || true)"
+          [ -n "$manifest" ] && cp "$manifest" artifacts-meta/ || echo "::warning::no manifest found"
+          cp openwrt/.config artifacts-meta/full.config
+          (cd openwrt/bin/targets/zte/zx279133 && sha256sum *-zte_g7615-* *-zte_g7615v2-* > "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS") || true
+          {
+            echo "source=${{ inputs.source_repo }}@${{ inputs.source_ref }} $SOURCE_SHA"
+            echo "dae_kdae=${{ inputs.dae_repo }}@${{ inputs.dae_ref }} $DAE_SHA (daed core)"
+            echo "luci_app_daed=${{ inputs.luci_daed_repo }}@${{ inputs.luci_daed_ref }} $LUCI_DAED_SHA"
+            echo "disable_flow_offload=${{ inputs.disable_flow_offload }}"
+          } > artifacts-meta/BUILD-INFO.txt
+          cat artifacts-meta/BUILD-INFO.txt; cat artifacts-meta/SHA256SUMS || true
+      - uses: actions/upload-artifact@v4
+        with: {name: "zte-kdae-imagebuilder-${{ steps.resolve.outputs.source_sha }}", path: "openwrt/bin/targets/zte/zx279133/*imagebuilder*", if-no-files-found: error, retention-days: 90}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "zte-g7615-g7615v2-kdae-base-${{ steps.resolve.outputs.source_sha }}"
+          path: |
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615-*
+            openwrt/bin/targets/zte/zx279133/*-zte_g7615v2-*
+            artifacts-meta/*
+          if-no-files-found: error
+          retention-days: 30
+      - name: Verify IB + firmware
+        shell: bash
+        run: |
+          set -euo pipefail
+          manifest="$(ls openwrt/bin/targets/zte/zx279133/*.manifest | head -n1)"
+          for p in daed luci-app-daed dnsmasq-full firewall4 ip-full; do
+            grep -E "^$p - " "$manifest" || { echo "::error::$p not in manifest"; cat "$manifest"; exit 1; }
+          done
+          if grep -E '^(honk|luci-app-honk) - ' "$manifest"; then
+            echo "::error::honk present in manifest; this build must not contain honk"; exit 1; fi
+          # pon/fttr 是 DEVICE_PACKAGES 的 =m 包，不在 generic manifest，
+          # 查 bin/packages apk（进 IB 包仓库供 package-image 选入）
+          for p in zte-pon-tools luci-app-zte-pon zte-fttrd luci-app-zte-fttr v2ray-geoip v2ray-geosite; do
+            found="$(find openwrt/bin/packages -name "${p}*.apk" -print -quit || true)"
+            [ -n "$found" ] || { echo "::error::$p apk not in bin/packages (missing from IB repo)"; exit 1; }
+            echo "OK $p: $found"
+          done
+          for dev in zte_g7615 zte_g7615v2; do
+            ls openwrt/bin/targets/zte/zx279133/*-${dev}-*sysupgrade* >/dev/null
+            ls openwrt/bin/targets/zte/zx279133/*-${dev}-*initramfs* >/dev/null
+          done
+          echo "verify OK"
+      - name: Publish IB release
+        if: success()
+        env: {GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}"}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="imagebuilder-${{ steps.resolve.outputs.source_sha }}"
+          gh release create "$tag" --title "ZTE kdae ImageBuilder ${{ steps.resolve.outputs.source_sha }}" --notes "Standalone ImageBuilder (zte/zx279133 dual profile, kdae/daed + pon). Use package-image to assemble." openwrt/bin/targets/zte/zx279133/*imagebuilder* || gh release upload "$tag" openwrt/bin/targets/zte/zx279133/*imagebuilder* --clobber
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with: {name: zte-kdae-ib-build-logs, path: "openwrt/logs/**\nartifacts-meta/*", if-no-files-found: warn, retention-days: 7}
