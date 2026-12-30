@@ -5,7 +5,7 @@ name: Build ZTE ImageBuilder (one-time full build, kdae)
   workflow_dispatch:
     inputs:
       source_repo: {description: "ZWRT repo", required: true, default: "fxfall/ZWRT"}
-      source_ref: {description: "ZWRT branch", required: true, default: "next"}
+      source_ref: {description: "ZWRT branch", required: true, default: "master"}
       dae_repo: {description: "dae(kdae) repo", required: true, default: "olicesx/dae"}
       dae_ref: {description: "dae branch", required: true, default: "kdae"}
       luci_daed_repo: {description: "luci-app-daed repo", required: true, default: "QiuSimons/luci-app-daed"}
