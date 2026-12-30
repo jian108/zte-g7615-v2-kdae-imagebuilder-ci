@@ -1,11 +1,16 @@
 name: Build ZTE ImageBuilder (one-time full build, kdae)
-# 一次全编产 standalone ImageBuilder（fxfall/ZWRT@next 双机 +
-# kdae/daed）；之后 package-image 分钟级打包。
+# 一次全编产 standalone ImageBuilder（fxfall/ZWRT 双机 + kdae/daed）；
+# 之后 package-image 分钟级打包。
+# 源码钉 run #1 成功时的 next 提交 8c7d5d7d：fxfall 已删 next 分支
+# （run #2/#4 checkout fetch 失败），master 已把双机拆到 zx279132/
+# zx279133 两个 subtarget（run #5 defconfig 丢 zte_g7615 profile），
+# 单 IB 双机只能用钉住的 next 树；toolchain 缓存 key 绑 source_sha，
+# 钉同一 SHA 可命中 run #1 缓存。
 "on":
   workflow_dispatch:
     inputs:
       source_repo: {description: "ZWRT repo", required: true, default: "fxfall/ZWRT"}
-      source_ref: {description: "ZWRT branch", required: true, default: "master"}
+      source_ref: {description: "ZWRT ref (pinned next SHA)", required: true, default: "8c7d5d7d8e35ba95b1d488324064ae93f624ff80"}
       dae_repo: {description: "dae(kdae) repo", required: true, default: "olicesx/dae"}
       dae_ref: {description: "dae branch", required: true, default: "kdae"}
       luci_daed_repo: {description: "luci-app-daed repo", required: true, default: "QiuSimons/luci-app-daed"}
@@ -270,3 +275,4 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with: {name: zte-kdae-ib-build-logs, path: "openwrt/logs/**\nartifacts-meta/*", if-no-files-found: warn, retention-days: 7}
+        
