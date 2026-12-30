@@ -17,3 +17,8 @@ daed/kdae 与依赖、BTF 内核），之后 `package-image` 下载 IB 双 profi
 - flow offload 首启默认关（NPU 硬件卸载可能绕过 dae TC/eBPF 分流）；
   bpffs 开机挂载。honk 配置不能整份给 daed，IPv6/DNS 优化需在 daed 重做。
 - daed 面板不要暴露 WAN。
+
+## 2026-12-31 真机修复
+- luci_daed 运行时 sed 把 env 行插进 cleanup_netns（/run/netns 首个匹配），产生无 command 的 daed::env 实例；改为构建期写进 daed.init instance 内并删 sed hack。
+- daed stop 清理残留 tc hook、reload_service 全量 restart、DAE_DISABLE_NETKIT=1 回退 veth 避开 netkit tcx reload 冲突（待真机验证）。
+- LuCI apply 同时 restart luci_daed + daed。
