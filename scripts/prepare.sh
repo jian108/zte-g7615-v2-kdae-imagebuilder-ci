@@ -65,6 +65,59 @@ for name in daed luci-app-daed; do
   rm -rf "package/dae/$name"
   cp -a "$DAED_PKGS_DIR/$name" "package/dae/$name"
 done
+# 真机修复（2026-12-31 G7615V2 实测）：luci_daed 的 start_service 用
+# sed '/run/i\ procd_set_param env DAE_LOCATION_ASSET=...' 运行时改
+# /etc/init.d/daed，首个 /run/ 匹配是 cleanup_netns 里的
+# /run/netns/daens，env 行被插进 cleanup_netns 函数体、在
+# procd_open_instance 之外执行，procd 因此建出无 command 的
+# daed::env 实例（logread 反复 "Not starting instance daed::env"），
+# 且 DAE_LOCATION_ASSET 从未真正传给 daed 实例。修法：构建期直接把
+# env 行写进 daed.init 的 instance 内、删掉 luci_daed 的运行时 sed；
+# 同时 stop 时清理残留 tc hook（kdae reload 报 tcx link file exists
+# 后回滚也失败，残留 hook 会毒化下一次启动），并显式 reload_service
+# 走全量 restart。DAE_DISABLE_NETKIT=1 让 kdae 回退 veth 数据面避开
+# netkit dae0peer 上的 tcx 重载冲突（上游 issue 提及该 env 开关；
+# 若当前 kdae 不识别也只是无害环境变量，真机验证）。
+python3 - <<'PYEOF'
+import pathlib
+init = pathlib.Path("package/dae/daed/files/daed.init")
+t = init.read_text()
+anchor = '\tprocd_open_instance "$CONF"\n'
+assert t.count(anchor) == 1, "daed.init procd_open_instance anchor not found"
+if "DAE_LOCATION_ASSET" not in t:
+    t = t.replace(anchor, anchor +
+                  '\tprocd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray"\n'
+                  '\tprocd_set_param env DAE_DISABLE_NETKIT="1"\n')
+old_stop = 'stop_service() {\n\n\tprocd_kill "$CONF" ""\n\n\tcleanup_netns\n\n}'
+new_stop = ('stop_service() {\n\n\tprocd_kill "$CONF" ""\n\n\tcleanup_netns\n\n'
+            '\tfor dev in dae0peer dae0 br-lan; do\n'
+            '\t\ttc filter del dev "$dev" ingress 2>/dev/null\n'
+            '\tdone\n\n}\n\n'
+            'reload_service() {\n\n\trestart\n\n}')
+assert t.count(old_stop) == 1, "daed.init stop_service shape changed"
+t = t.replace(old_stop, new_stop)
+init.write_text(t)
+print("patched daed.init: env in instance, tc cleanup on stop, reload=restart")
+luci_init = pathlib.Path("package/dae/luci-app-daed/root/etc/init.d/luci_daed")
+t = luci_init.read_text()
+lines = t.splitlines(keepends=True)
+kept = [ln for ln in lines if "DAE_LOCATION_ASSET" not in ln
+        and ln.strip() != '"/etc/init.d/daed"']
+assert len(kept) < len(lines), "luci_daed sed hack line not found"
+luci_init.write_text("".join(kept))
+print("patched luci_daed: removed runtime sed hack")
+basic = pathlib.Path("package/dae/luci-app-daed/luasrc/model/cbi/daed/basic.lua")
+t = basic.read_text()
+old_apply = 'luci.sys.exec("/etc/init.d/daed restart")'
+assert t.count(old_apply) == 1, "basic.lua on_after_apply shape changed"
+t = t.replace(old_apply,
+              'luci.sys.exec("/etc/init.d/luci_daed restart; /etc/init.d/daed restart")')
+basic.write_text(t)
+print("patched basic.lua: apply restarts luci_daed + daed")
+PYEOF
+grep -q 'procd_set_param env DAE_LOCATION_ASSET' package/dae/daed/files/daed.init
+grep -q 'reload_service' package/dae/daed/files/daed.init
+! grep -q 'DAE_LOCATION_ASSET' package/dae/luci-app-daed/root/etc/init.d/luci_daed
 DAED_MK=package/dae/daed/Makefile
 python3 - "$DAED_MK" "$DAE_REPO" "$DAE_SHA" "$DAE_SRC" <<'PYEOF'
 import pathlib, re, sys
