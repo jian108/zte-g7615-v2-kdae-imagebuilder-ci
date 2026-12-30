@@ -88,12 +88,14 @@ if "DAE_LOCATION_ASSET" not in t:
     t = t.replace(anchor, anchor +
                   '\tprocd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray"\n'
                   '\tprocd_set_param env DAE_DISABLE_NETKIT="1"\n')
-old_stop = 'stop_service() {\n\n\tprocd_kill "$CONF" ""\n\n\tcleanup_netns\n\n}'
-new_stop = ('stop_service() {\n\n\tprocd_kill "$CONF" ""\n\n\tcleanup_netns\n\n'
+# 上游 kix 的 stop_service 无空行（run #3 实测断言失败于此：
+# 假设的带空行形状不存在）。按真实形状精确匹配，仍带断言防上游改版。
+old_stop = 'stop_service() {\n\tprocd_kill "$CONF" ""\n\tcleanup_netns\n}'
+new_stop = ('stop_service() {\n\tprocd_kill "$CONF" ""\n\tcleanup_netns\n'
             '\tfor dev in dae0peer dae0 br-lan; do\n'
             '\t\ttc filter del dev "$dev" ingress 2>/dev/null\n'
-            '\tdone\n\n}\n\n'
-            'reload_service() {\n\n\trestart\n\n}')
+            '\tdone\n}\n\n'
+            'reload_service() {\n\trestart\n}')
 assert t.count(old_stop) == 1, "daed.init stop_service shape changed"
 t = t.replace(old_stop, new_stop)
 init.write_text(t)
