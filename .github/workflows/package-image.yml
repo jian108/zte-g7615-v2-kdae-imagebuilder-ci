@@ -1,0 +1,113 @@
+name: Package ZTE firmware (ImageBuilder, kdae+daed)
+# daed/kdae 已编进 IB 包仓库，打包只组装，不注入外部 apk。
+on:
+  workflow_dispatch:
+    inputs:
+      ib_url:
+        description: "IB tarball URL (留空自动取本仓库最新 imagebuilder-* release)"
+        default: ""
+      ib_artifact_id:
+        description: "或: build-imagebuilder run 的 artifact id (留空不用)"
+        default: ""
+permissions:
+  contents: read
+  actions: read
+env: {TZ: Asia/Shanghai, GH_REPO: "${{ github.repository }}"}
+jobs:
+  package:
+    name: ZTE G7615+G7615V2 image (kdae+daed)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: ci, persist-credentials: false}
+      - name: Download IB
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          set -euo pipefail
+          if [ -n "${{ inputs.ib_artifact_id }}" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/${{ inputs.ib_artifact_id }}/zip" > ib-artifact.zip
+            rm -rf ib-artifact && mkdir ib-artifact && unzip -o -q ib-artifact.zip -d ib-artifact
+            count="$(find ib-artifact -maxdepth 1 -type f -name '*imagebuilder*' | wc -l)"
+            [ "$count" = "1" ] || { echo "::error::expected 1 IB tarball, got $count"; exit 1; }
+            mv "$(find ib-artifact -maxdepth 1 -type f -name '*imagebuilder*')" ib.tarball
+          elif [ -n "${{ inputs.ib_url }}" ]; then
+            case "${{ inputs.ib_url }}" in https://*) ;; *) echo "::error::ib_url must be https"; exit 1;; esac
+            curl -fL --retry 3 -o ib.tarball "${{ inputs.ib_url }}"
+          else
+            tag="$(gh release list --limit 20 --json tagName -q '[.[] | select(.tagName | startswith("imagebuilder-"))][0].tagName')"
+            [ -n "$tag" ] && [ "$tag" != "null" ] || { echo "::error::no imagebuilder-* release; run build-imagebuilder first"; exit 1; }
+            echo "IB release tag: $tag"
+            gh release download "$tag" --pattern '*imagebuilder*' --output ib.tarball
+          fi
+          ls -lh ib.tarball
+          mkdir -p ib; tar -xf ib.tarball -C ib --strip-components=1; ls ib
+          make -C ib info > ib-info.txt; head -60 ib-info.txt
+          grep -q 'zte_g7615' ib-info.txt; grep -q 'zte_g7615v2' ib-info.txt
+          # ZWRT IB tarball 可能缺 repositories 文件（ZTE IB package run#1:
+          # apk 读不到 repositories -> 0 packages）。补本地 packages.adb
+          # 绝对 file:// 路径；索引生成见下（IB 自带 apk mkndx 曾段错误，
+          # 用 Alpine apk-tools-static 签名生成，ZTE IB 已验证路线）。
+          ls ib/packages/*.apk | wc -l
+          ls ib/packages/daed*.apk ib/packages/luci-app-daed*.apk
+          if [ ! -f ib/repositories ]; then
+            echo "file://$GITHUB_WORKSPACE/ib/packages/packages.adb" > ib/repositories
+          fi
+          cat ib/repositories
+          if [ ! -f ib/keys/local-private-key.pem ]; then
+            mkdir -p ib/keys
+            openssl ecparam -genkey -name prime256v1 -noout -out ib/keys/local-private-key.pem
+            openssl ec -in ib/keys/local-private-key.pem -pubout -out ib/keys/local-public-key.pem
+          fi
+          mkdir -p /tmp/apkstatic
+          curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64/APKINDEX.tar.gz -o /tmp/APKINDEX.tar.gz
+          tar -xzOf /tmp/APKINDEX.tar.gz APKINDEX > /tmp/APKINDEX.txt
+          aver="$(awk '/^P:apk-tools-static$/{f=1} f&&/^V:/{print substr($0,3); exit}' /tmp/APKINDEX.txt)"
+          echo "apk_tools_static=$aver"
+          curl -fsSL "https://dl-cdn.alpinelinux.org/alpine/latest-stable/main/x86_64/apk-tools-static-$aver.apk" -o /tmp/apk-static.apk
+          tar -xzf /tmp/apk-static.apk -C /tmp/apkstatic || true
+          SYS_APK=/tmp/apkstatic/sbin/apk.static; ls -lh "$SYS_APK"; "$SYS_APK" --version || true
+          (cd ib/packages && "$SYS_APK" mkndx --keys-dir "$GITHUB_WORKSPACE/ib/keys" --sign "$GITHUB_WORKSPACE/ib/keys/local-private-key.pem" --allow-untrusted --output packages.adb *.apk)
+          test -s ib/packages/packages.adb
+          ls -lh ib/packages/packages.adb
+      - name: Assemble both profiles
+        run: |
+          set -euo pipefail
+          # IB 默认集含 dnsmasq/ip-tiny/firewall 变体，包仓库只有
+          # dnsmasq-full/ip-full/firewall4，不剔除 apk 报 no such package
+          base="-dnsmasq -ip-tiny -firewall $(tr '\n' ' ' < ci/config/packages.txt) "
+          for dev in zte_g7615 zte_g7615v2; do
+            extra=""
+            # fttr/mini-OLT 只在 G7615V2 硬件上（ZX279201），G7615 不加
+            if [ "$dev" = "zte_g7615v2" ]; then extra="zte-fttrd luci-app-zte-fttr kmod-zte-zx279201"; fi
+            echo "== $dev PACKAGES=$base $extra"
+            make -C ib image PROFILE="$dev" PACKAGES="$base $extra" \
+              FILES="$GITHUB_WORKSPACE/ci/files" BIN_DIR="$GITHUB_WORKSPACE/out/$dev" V=s
+          done
+      - name: Collect + verify manifests
+        run: |
+          set -euo pipefail
+          mkdir -p out-meta
+          for dev in zte_g7615 zte_g7615v2; do
+            echo "== $dev"; ls -lh "out/$dev/"
+            m="$(ls out/$dev/*.manifest | head -n1)"
+            cp "$m" "out-meta/${dev}.manifest"
+            for p in daed luci-app-daed luci-app-zte-pon zte-pon-tools dnsmasq-full ip-full firewall4 kmod-sched-bpf kmod-veth; do
+              grep -q "^$p " "$m" || { echo "::error::$dev manifest 缺 $p"; cat "$m"; exit 1; }
+            done
+            if grep -qE '^(honk|luci-app-honk) ' "$m"; then
+              echo "::error::$dev manifest 含 honk，本版不要"; exit 1; fi
+            if [ "$dev" = "zte_g7615v2" ]; then
+              grep -q "^luci-app-zte-fttr " "$m" || { echo "::error::v2 manifest 缺 fttr"; exit 1; }
+            fi
+            ls out/$dev/*-${dev}-*sysupgrade* >/dev/null
+          done
+          (cd out && find . -name '*sysupgrade*' -type f -exec sha256sum {} + | sort) > out-meta/SHA256SUMS
+          cat out-meta/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zte-g7615-g7615v2-kdae-imagebuilder
+          path: |
+            out/
+            out-meta/
+          if-no-files-found: error
+          retention-days: 30
