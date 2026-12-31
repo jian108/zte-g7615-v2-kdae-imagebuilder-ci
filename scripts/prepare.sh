@@ -86,8 +86,7 @@ anchor = '\tprocd_open_instance "$CONF"\n'
 assert t.count(anchor) == 1, "daed.init procd_open_instance anchor not found"
 if "DAE_LOCATION_ASSET" not in t:
     t = t.replace(anchor, anchor +
-                  '\tprocd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray"\n'
-                  '\tprocd_set_param env DAE_DISABLE_NETKIT="1"\n')
+                  '\tprocd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray" DAE_DISABLE_NETKIT="1"\n')
 # 上游 kix 的 stop_service 无空行（run #3 实测断言失败于此：
 # 假设的带空行形状不存在）。按真实形状精确匹配，仍带断言防上游改版。
 old_stop = 'stop_service() {\n\tprocd_kill "$CONF" ""\n\tcleanup_netns\n}'
@@ -366,12 +365,36 @@ for rel, old, new in edits:
         raise SystemExit(f"kdae-wing-compat: pattern not found in {rel}: {old[:80]!r}")
 print("kdae-wing-compat: all wing API adaptations applied")
 '''
+
+core_patch_py = r'''
+import pathlib, sys
+core = pathlib.Path(sys.argv[1])
+f = core / "control/netns_utils.go"
+t = f.read_text()
+old = """func (ns *DaeNetns) supportsNetkit() bool {
+\tif ns.kernelVersion == nil {"""
+new = """func (ns *DaeNetns) supportsNetkit() bool {
+\tif os.Getenv("DAE_DISABLE_NETKIT") == "1" {
+\t\treturn false
+\t}
+\tif ns.kernelVersion == nil {"""
+if old in t:
+    assert t.count(old) == 1
+    f.write_text(t.replace(old, new))
+    print("kdae-core-patch: supportsNetkit honors DAE_DISABLE_NETKIT")
+elif new in t:
+    print("kdae-core-patch: already patched")
+else:
+    raise SystemExit("kdae-core-patch: supportsNetkit shape not found")
+'''
+(mk.parent / "kdae-core-patch.py").write_text(core_patch_py)
+print("wrote kdae-core-patch.py")
 compat_path = mk.parent / "kdae-wing-compat.py"
 compat_path.write_text(compat_py)
 print(f"wrote {compat_path}")
 old_gen = "\t\tgo generate ./... ; \\\n\t\tcd dae-core ; \\"
 new_gen = ('\t\tpython3 $(CURDIR)/kdae-wing-compat.py . && \\\n'
-           '\t\t(cd dae-core && GOFLAGS="-mod=mod" go mod tidy && '
+           '\t\t(cd dae-core && python3 $(CURDIR)/kdae-core-patch.py . && GOFLAGS="-mod=mod" go mod tidy && '
            'go list -m all > /dev/null) && \\\n'
            f'\t\t{sync_replaces} && \\\n'
            '\t\tGOFLAGS="-mod=mod" go mod tidy && go list -m all > /dev/null && \\\n'
